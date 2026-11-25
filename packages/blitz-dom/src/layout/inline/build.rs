@@ -48,6 +48,10 @@ pub(crate) fn build_inline_layout_into(
     // Create a parley style run builder
     let mut builder = layout_ctx.style_run_builder(font_ctx, scale, true);
     let root_style_index = builder.push_style(parley_style, None);
+    let root_span = StyleSpan {
+        index: root_style_index,
+        parent: None,
+    };
     if let Some(style) = root_node_style.as_deref() {
         builder.set_base_direction(stylo_to_parley::base_direction(
             style.clone_direction(),
@@ -80,11 +84,13 @@ pub(crate) fn build_inline_layout_into(
             Marker::Char(char) => {
                 let marker_style_index = builder.push_modified_style(
                     root_style_index,
+                    None,
                     [parley::StyleProperty::FontFamily(BULLET_FONT_FAMILY.into())],
                 );
                 collapser.push_generated(
                     &mut builder,
                     marker_style_index,
+                    None,
                     inline_context_root_node_id,
                     &format!("{char} "),
                     root_white_space,
@@ -93,6 +99,7 @@ pub(crate) fn build_inline_layout_into(
             Marker::String(str) => collapser.push_generated(
                 &mut builder,
                 root_style_index,
+                None,
                 inline_context_root_node_id,
                 str,
                 root_white_space,
@@ -114,7 +121,7 @@ pub(crate) fn build_inline_layout_into(
             oof_boxes,
             nodes,
             before_id,
-            root_style_index,
+            root_span,
             &text_transform,
         );
     }
@@ -126,7 +133,7 @@ pub(crate) fn build_inline_layout_into(
             oof_boxes,
             nodes,
             child_id,
-            root_style_index,
+            root_span,
             &text_transform,
         );
     }
@@ -138,7 +145,7 @@ pub(crate) fn build_inline_layout_into(
             oof_boxes,
             nodes,
             after_id,
-            root_style_index,
+            root_span,
             &text_transform,
         );
     }
@@ -149,6 +156,12 @@ pub(crate) fn build_inline_layout_into(
     text_layout.offset_map = offset_map;
     return;
 
+    #[derive(Clone, Copy)]
+    struct StyleSpan {
+        index: u16,
+        parent: Option<u16>,
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_inline_layout_recursive(
         builder: &mut StyleRunBuilder<TextBrush>,
@@ -157,7 +170,7 @@ pub(crate) fn build_inline_layout_into(
         oof_boxes: &mut Vec<OutOfFlowBox>,
         nodes: &crate::NodeTree,
         node_id: NodeId,
-        parent_style_index: u16,
+        parent_span: StyleSpan,
         parent_text_transform: &CaseTransform,
     ) {
         let node = &nodes[node_id];
@@ -208,7 +221,7 @@ pub(crate) fn build_inline_layout_into(
                         } else {
                             collapser.push_inline_box(
                                 builder,
-                                parent_style_index,
+                                parent_span.index,
                                 node_id,
                                 InlineBox {
                                     id: node_id.as_u64(),
@@ -233,9 +246,10 @@ pub(crate) fn build_inline_layout_into(
                         // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                     }
                     (DisplayOutside::None, DisplayInside::Contents) => {
-                        let child_style_index = style.map_or(parent_style_index, |s| {
-                            builder.push_modified_style(
-                                parent_style_index,
+                        let child_span = style.map_or(parent_span, |s| StyleSpan {
+                            index: builder.push_modified_style(
+                                parent_span.index,
+                                parent_span.parent,
                                 [
                                     parley::StyleProperty::WhiteSpaceCollapse(
                                         stylo_to_parley::white_space_collapse(
@@ -249,7 +263,8 @@ pub(crate) fn build_inline_layout_into(
                                         stylo_to_parley::collapsed_space(s.clone_text_transform()),
                                     ),
                                 ],
-                            )
+                            ),
+                            parent: parent_span.parent,
                         });
                         if let Some(before_id) = node.before() {
                             build_inline_layout_recursive(
@@ -259,7 +274,7 @@ pub(crate) fn build_inline_layout_into(
                                 oof_boxes,
                                 nodes,
                                 before_id,
-                                child_style_index,
+                                child_span,
                                 &text_transform,
                             );
                         }
@@ -272,7 +287,7 @@ pub(crate) fn build_inline_layout_into(
                                 oof_boxes,
                                 nodes,
                                 child_id,
-                                child_style_index,
+                                child_span,
                                 &text_transform,
                             );
                         }
@@ -284,7 +299,7 @@ pub(crate) fn build_inline_layout_into(
                                 oof_boxes,
                                 nodes,
                                 after_id,
-                                child_style_index,
+                                child_span,
                                 &text_transform,
                             );
                         }
@@ -297,7 +312,7 @@ pub(crate) fn build_inline_layout_into(
                         } else if *tag_name == local_name!("br") {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             // TODO: update span id for br spans
-                            collapser.push_line_break(builder, parent_style_index, node_id);
+                            collapser.push_line_break(builder, parent_span.index, node_id);
                             text_transformer.word_break(collapser.text().len());
                         } else if node.before().is_some()
                             || !node.children.is_empty()
@@ -312,7 +327,11 @@ pub(crate) fn build_inline_layout_into(
                                     ..Default::default()
                                 });
 
-                            let style_index = builder.push_style(style, Some(parent_style_index));
+                            let style_index = builder.push_style(style, Some(parent_span.index));
+                            let child_span = StyleSpan {
+                                index: style_index,
+                                parent: Some(parent_span.index),
+                            };
 
                             if let Some(before_id) = node.before() {
                                 build_inline_layout_recursive(
@@ -322,7 +341,7 @@ pub(crate) fn build_inline_layout_into(
                                     oof_boxes,
                                     nodes,
                                     before_id,
-                                    style_index,
+                                    child_span,
                                     &text_transform,
                                 );
                             }
@@ -335,7 +354,7 @@ pub(crate) fn build_inline_layout_into(
                                     oof_boxes,
                                     nodes,
                                     child_id,
-                                    style_index,
+                                    child_span,
                                     &text_transform,
                                 );
                             }
@@ -347,7 +366,7 @@ pub(crate) fn build_inline_layout_into(
                                     oof_boxes,
                                     nodes,
                                     after_id,
-                                    style_index,
+                                    child_span,
                                     &text_transform,
                                 );
                             }
@@ -372,7 +391,8 @@ pub(crate) fn build_inline_layout_into(
                 let white_space = white_space(text_style(nodes, node_id).as_deref());
                 collapser.push_text(
                     builder,
-                    parent_style_index,
+                    parent_span.index,
+                    parent_span.parent,
                     node_id,
                     &data.content,
                     text,

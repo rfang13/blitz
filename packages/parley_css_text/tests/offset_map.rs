@@ -126,6 +126,7 @@ fn lay_out(items: &[Item], width: Option<f32>) -> Laid {
                 collapser.push_text(
                     &mut builder,
                     style_index,
+                    Some(root_style),
                     node,
                     source,
                     text,

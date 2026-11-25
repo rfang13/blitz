@@ -338,9 +338,9 @@ wgpu_context = { workspace = true }
 
 # Parley StyleRunBuilder parent support (stacked on linebender/parley#940)
 [patch.crates-io]
-parley = { git = "https://github.com/DioxusLabs/parley", rev = "d1ab3dcb94f6b1ab8a99fa6513f8ada46e0565f3" }
-fontique = { git = "https://github.com/DioxusLabs/parley", rev = "d1ab3dcb94f6b1ab8a99fa6513f8ada46e0565f3" }
-parlance = { git = "https://github.com/DioxusLabs/parley", rev = "d1ab3dcb94f6b1ab8a99fa6513f8ada46e0565f3" }
-parley_data = { git = "https://github.com/DioxusLabs/parley", rev = "d1ab3dcb94f6b1ab8a99fa6513f8ada46e0565f3" }
-parley_emoji = { git = "https://github.com/DioxusLabs/parley", rev = "d1ab3dcb94f6b1ab8a99fa6513f8ada46e0565f3" }
-parley_engine = { git = "https://github.com/DioxusLabs/parley", rev = "d1ab3dcb94f6b1ab8a99fa6513f8ada46e0565f3" }
+parley = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
+fontique = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
+parlance = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
+parley_data = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
+parley_emoji = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
+parley_engine = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }

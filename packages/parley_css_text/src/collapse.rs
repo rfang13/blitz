@@ -42,6 +42,8 @@ struct Pending {
     kept_unit: usize,
     /// The style of the span where the collapsible run started.
     style_index: u16,
+    /// The parent of `style_index`, so a wrappable copy can be pushed as its sibling.
+    parent_style_index: Option<u16>,
     space: &'static str,
     /// Whether the span where the run started allows wrapping.
     start_wrap: bool,
@@ -105,14 +107,15 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
         self.pending.is_some()
     }
 
-    /// Collapses and pushes the content of the text node `node` under `style_index`. `text` is
-    /// `source` after `text-transform`, which reports where their lengths differ as `changes`, in
-    /// order.
+    /// Collapses and pushes the content of the text node `node` under `style_index` (whose parent
+    /// in `builder` is `parent_style_index`, or `None` for the root). `text` is `source` after
+    /// `text-transform`, which reports where their lengths differ as `changes`, in order.
     #[allow(clippy::too_many_arguments)]
     pub fn push_text<B: Brush>(
         &mut self,
         builder: &mut StyleRunBuilder<'_, B>,
         style_index: u16,
+        parent_style_index: Option<u16>,
         node: Id,
         source: &str,
         text: &str,
@@ -122,7 +125,14 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
         self.map.begin_node(node);
         if !text.is_empty() {
             self.next_change = 0;
-            self.collapse(builder, style_index, text, changes, white_space);
+            self.collapse(
+                builder,
+                style_index,
+                parent_style_index,
+                text,
+                changes,
+                white_space,
+            );
         }
         self.map.end_node(source.len(), self.text.len());
     }
@@ -132,6 +142,7 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
         &mut self,
         builder: &mut StyleRunBuilder<'_, B>,
         style_index: u16,
+        parent_style_index: Option<u16>,
         node: Id,
         text: &str,
         white_space: WhiteSpace,
@@ -143,6 +154,7 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
         self.push_text(
             builder,
             style_index,
+            parent_style_index,
             node,
             "",
             text,
@@ -218,6 +230,7 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
         &mut self,
         builder: &mut StyleRunBuilder<'_, B>,
         style_index: u16,
+        parent_style_index: Option<u16>,
         text: &str,
         changes: &[TextChange],
         white_space: WhiteSpace,
@@ -253,6 +266,7 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
                     c.len_utf8(),
                     run_len,
                     style_index,
+                    parent_style_index,
                     white_space,
                 );
                 pos += run_len;
@@ -294,6 +308,7 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
     }
 
     /// Records a collapsible run at `pos` whose first character is `first_len` bytes long.
+    #[allow(clippy::too_many_arguments)]
     fn collapse_run(
         &mut self,
         changes: &[TextChange],
@@ -301,6 +316,7 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
         first_len: usize,
         run_len: usize,
         style_index: u16,
+        parent_style_index: Option<u16>,
         white_space: WhiteSpace,
     ) {
         let source = source_at(changes, pos);
@@ -313,6 +329,7 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
         self.pending = Some(Pending {
             kept_unit,
             style_index,
+            parent_style_index,
             space: white_space.collapsed_space,
             start_wrap: white_space.wrap,
             wrap: white_space.wrap,
@@ -335,6 +352,7 @@ impl<Id: Copy + Ord> WhiteSpaceCollapser<Id> {
         let style_index = if pending.wrap && !pending.start_wrap {
             builder.push_modified_style(
                 pending.style_index,
+                pending.parent_style_index,
                 [StyleProperty::TextWrapMode(TextWrapMode::Wrap)],
             )
         } else {
