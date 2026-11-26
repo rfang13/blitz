@@ -1987,19 +1987,25 @@ impl Node {
                         if !is_in_target(run_node_id) {
                             continue;
                         }
-                        let (rel_dx, rel_dy) =
-                            self.with(run_node_id).inline_relative_offset(inline_root_id);
-                        let metrics = glyph_run.run().font_metrics();
+                        let (rel_dx, rel_dy) = self
+                            .with(run_node_id)
+                            .inline_relative_offset(inline_root_id);
                         let x0 = glyph_run.offset() + rel_dx * scale;
                         let x1 = x0 + glyph_run.advance();
-                        // Position the inline fragment vertically from the run's own shifted
-                        // baseline and font ascent/descent (plus any `position: relative` offset),
-                        // matching Chromium's inline content-area rects for `<sup>`, `<sub>`,
-                        // `<strong>`, `<em>`, and `<span>`. Fall back to the line box only if
-                        // the font has degenerate zero ascent/descent.
-                        let (y0, y1) = if metrics.ascent + metrics.descent > 0.0 {
+                        // CSS 2.2 §10.6.1: inline content-area height comes from the span's first
+                        // available font (`span_metrics()`), not a fallback font's taller metrics
+                        // (e.g. CJK fallback in a Latin-first stack), positioned around the run's
+                        // shifted baseline (plus any `position: relative` offset). This keeps
+                        // `<sup>`/`<sub>` at their own smaller `span_metrics()` while matching
+                        // Chromium's `Range.getClientRects()` / `getBoundingClientRect()`.
+                        let span_m = glyph_run.span_metrics();
+                        let font_m = glyph_run.run().font_metrics();
+                        let (y0, y1) = if span_m.ascent + span_m.descent > 0.0 {
                             let baseline = glyph_run.baseline() + rel_dy * scale;
-                            (baseline - metrics.ascent, baseline + metrics.descent)
+                            (baseline - span_m.ascent, baseline + span_m.descent)
+                        } else if font_m.ascent + font_m.descent > 0.0 {
+                            let baseline = glyph_run.baseline() + rel_dy * scale;
+                            (baseline - font_m.ascent, baseline + font_m.descent)
                         } else {
                             (
                                 line_metrics.block_min_coord + rel_dy * scale,

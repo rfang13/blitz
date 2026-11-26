@@ -70,12 +70,18 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                 .get_node(run_node_id)
                 .map(|node| node.inline_relative_offset(inline_root_id))
                 .unwrap_or((0.0, 0.0));
-            let metrics = glyph_run.run().font_metrics();
+            let span_m = glyph_run.span_metrics();
+            let font_m = glyph_run.run().font_metrics();
+            let (ascent, descent) = if span_m.ascent + span_m.descent > 0.0 {
+                (span_m.ascent as f64, span_m.descent as f64)
+            } else {
+                (font_m.ascent as f64, font_m.descent as f64)
+            };
             let x = glyph_run.offset() as f64 + rel_dx as f64 * scale;
             let w = glyph_run.advance() as f64;
             let baseline = glyph_run.baseline() as f64 + rel_dy as f64 * scale;
-            let y0 = baseline - metrics.ascent as f64;
-            let y1 = baseline + metrics.descent as f64;
+            let y0 = baseline - ascent;
+            let y1 = baseline + descent;
             let run_rect = Rect::new(x, y0, x + w, y1);
 
             for (depth, &aid) in ancestors.iter().enumerate() {
@@ -122,12 +128,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             }
 
             let padding = styles.get_padding();
-            let pt = (padding
-                .padding_top
-                .0
-                .resolve(CSSPixelLength::new(0.0))
-                .px() as f64)
-                .max(0.0)
+            let pt = (padding.padding_top.0.resolve(CSSPixelLength::new(0.0)).px() as f64).max(0.0)
                 * scale;
             let pb = (padding
                 .padding_bottom
@@ -198,7 +199,12 @@ pub(crate) fn draw_inline_backgrounds<'a>(
 
             if has_border {
                 let edges = [
-                    (Edge::Top, bt, border.border_top_style, &border.border_top_color),
+                    (
+                        Edge::Top,
+                        bt,
+                        border.border_top_style,
+                        &border.border_top_color,
+                    ),
                     (
                         Edge::Right,
                         br,
@@ -222,7 +228,9 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                     if width <= 0.0 || edge_style.none_or_hidden() {
                         continue;
                     }
-                    let color = edge_color.resolve_to_absolute(&current_color).as_srgb_color();
+                    let color = edge_color
+                        .resolve_to_absolute(&current_color)
+                        .as_srgb_color();
                     if color.components[3] <= 0.0 {
                         continue;
                     }
@@ -687,8 +695,14 @@ mod tests {
         let root_id = doc.root_node().id;
         let mut m = doc.mutate();
         let html = m.create_element(qual_name!("html", html), vec![]);
-        let body = m.create_element(qual_name!("body", html), vec![style_attr("margin:0; font-size:24px")]);
-        let p = m.create_element(qual_name!("p", html), vec![style_attr("margin:20px; color:rgb(10,10,10)")]);
+        let body = m.create_element(
+            qual_name!("body", html),
+            vec![style_attr("margin:0; font-size:24px")],
+        );
+        let p = m.create_element(
+            qual_name!("p", html),
+            vec![style_attr("margin:20px; color:rgb(10,10,10)")],
+        );
 
         let t_base = m.create_text_node("Base");
         let sup_kw = m.create_element(
@@ -707,14 +721,18 @@ mod tests {
 
         let sup_em = m.create_element(
             qual_name!("span", html),
-            vec![style_attr("vertical-align:0.42em; font-size:75%; color:rgb(200,100,10)")],
+            vec![style_attr(
+                "vertical-align:0.42em; font-size:75%; color:rgb(200,100,10)",
+            )],
         );
         let t_sup_em = m.create_text_node("7");
         m.append_children(sup_em, &[t_sup_em]);
 
         let sub_em = m.create_element(
             qual_name!("span", html),
-            vec![style_attr("vertical-align:-0.22em; font-size:75%; color:rgb(10,150,100)")],
+            vec![style_attr(
+                "vertical-align:-0.22em; font-size:75%; color:rgb(10,150,100)",
+            )],
         );
         let t_sub_em = m.create_text_node("1");
         m.append_children(sub_em, &[t_sub_em]);
@@ -779,8 +797,14 @@ mod tests {
         let root_id = doc.root_node().id;
         let mut m = doc.mutate();
         let html = m.create_element(qual_name!("html", html), vec![]);
-        let body = m.create_element(qual_name!("body", html), vec![style_attr("margin:0; font-size:32px")]);
-        let p = m.create_element(qual_name!("p", html), vec![style_attr("margin:30px; color:rgb(10,10,10)")]);
+        let body = m.create_element(
+            qual_name!("body", html),
+            vec![style_attr("margin:0; font-size:32px")],
+        );
+        let p = m.create_element(
+            qual_name!("p", html),
+            vec![style_attr("margin:30px; color:rgb(10,10,10)")],
+        );
 
         let t_sigma = m.create_text_node("σ");
         // Exact Bootstrap/Normalize/presentation-deck rich-text pattern:
@@ -842,7 +866,10 @@ mod tests {
         let root_id = doc.root_node().id;
         let mut m = doc.mutate();
         let html = m.create_element(qual_name!("html", html), vec![]);
-        let body = m.create_element(qual_name!("body", html), vec![style_attr("margin:0; font-size:20px")]);
+        let body = m.create_element(
+            qual_name!("body", html),
+            vec![style_attr("margin:0; font-size:20px")],
+        );
         let p = m.create_element(qual_name!("p", html), vec![style_attr("margin:20px")]);
         let span = m.create_element(
             qual_name!("span", html),
@@ -876,7 +903,10 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(bg_fills, 1, "expected rounded background fill for inline span");
+        assert_eq!(
+            bg_fills, 1,
+            "expected rounded background fill for inline span"
+        );
         assert!(
             !border_fills.is_empty(),
             "expected border fill(s) for inline span"
