@@ -336,11 +336,11 @@ wgpu_context = { workspace = true }
 # parley = { path = "../parley/parley" }
 # fontique = { path = "../parley/fontique" }
 
-# Parley StyleRunBuilder parent support (stacked on linebender/parley#940)
+# Upstream Parley main (includes linebender/parley#940, #976, #985)
 [patch.crates-io]
-parley = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
-fontique = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
-parlance = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
-parley_data = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
-parley_emoji = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
-parley_engine = { git = "https://github.com/DioxusLabs/parley", rev = "5851998127dc9ddc04a8d4f33f261f7ceca80e48" }
+parley = { git = "https://github.com/linebender/parley", rev = "ab8b8ed772a0572ab981b8ee480f603158b01ab1" }
+fontique = { git = "https://github.com/linebender/parley", rev = "ab8b8ed772a0572ab981b8ee480f603158b01ab1" }
+parlance = { git = "https://github.com/linebender/parley", rev = "ab8b8ed772a0572ab981b8ee480f603158b01ab1" }
+parley_data = { git = "https://github.com/linebender/parley", rev = "ab8b8ed772a0572ab981b8ee480f603158b01ab1" }
+parley_emoji = { git = "https://github.com/linebender/parley", rev = "ab8b8ed772a0572ab981b8ee480f603158b01ab1" }
+parley_engine = { git = "https://github.com/linebender/parley", rev = "ab8b8ed772a0572ab981b8ee480f603158b01ab1" }
