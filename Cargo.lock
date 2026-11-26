@@ -1085,6 +1085,7 @@ dependencies = [
  "stylo",
  "taffy",
  "tracing",
+ "wuff",
 ]
 
 [[package]]

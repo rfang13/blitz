@@ -677,20 +677,40 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     .map(|f| f.expansion_rect())
                     .unwrap_or(Rect::ZERO);
 
-                let mut effect_layer_clip = border_box;
-                effect_layer_clip.x0 += filter_expansion_area.x0;
-                effect_layer_clip.y0 += filter_expansion_area.y0;
-                effect_layer_clip.x1 += filter_expansion_area.x1;
-                effect_layer_clip.y1 += filter_expansion_area.y1;
+                let (effect_layer_transform, effect_layer_clip) =
+                    if has_opacity && filter.is_none() && backdrop_filter.is_none() {
+                        // Pure opacity layer: use the viewport in scene coordinates so
+                        // overflowing descendants, badges, and shadows are not clipped to
+                        // `border_box` when `overflow` is `visible`. When `should_clip` is
+                        // true, the inner clip layer below handles overflow clipping.
+                        let viewport_rect = Rect::new(
+                            self.initial_x,
+                            self.initial_y,
+                            self.initial_x + self.width as f64,
+                            self.initial_y + self.height as f64,
+                        );
+                        (Affine::IDENTITY, viewport_rect)
+                    } else {
+                        let base = if backdrop_filter.is_some() || should_clip {
+                            border_box
+                        } else {
+                            overflow.union(border_box)
+                        };
+                        let mut expanded = base;
+                        expanded.x0 += filter_expansion_area.x0;
+                        expanded.y0 += filter_expansion_area.y0;
+                        expanded.x1 += filter_expansion_area.x1;
+                        expanded.y1 += filter_expansion_area.y1;
+                        (cx.transform, expanded)
+                    };
 
                 // Opacity/Filter layer if box has opacity or a filter.
-                // Clipped to border-box as it needs to include the background and borders.
                 self.layer_manager.maybe_with_layer(
                     scene,
                     has_opacity || filter.is_some() || backdrop_filter.is_some(),
                     BlendMode::default(),
                     opacity,
-                    cx.transform,
+                    effect_layer_transform,
                     &effect_layer_clip,
                     filter,
                     backdrop_filter,
@@ -706,7 +726,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         }
                         cx.stroke_devtools(scene);
 
-                        // TODO: allow layers with opacity to be unclipped (overflow: visible)
                         let clip = if is_text_input {
                             &cx.frame.text_input_clip_shape()
                         } else {
@@ -1041,13 +1060,14 @@ impl ElementCx<'_, '_> {
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
-            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
+            // Render inline element backgrounds and borders (e.g. `<span style="background: ...; border: ...">`)
             // behind the text and selection highlight.
             crate::text::draw_inline_backgrounds(
                 scene,
                 text_layout.layout.lines(),
                 self.context.dom,
                 transform,
+                self.scale,
                 self.node.id,
             );
 

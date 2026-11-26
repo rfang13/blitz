@@ -1,5 +1,5 @@
 use blitz_traits::node_id::NodeId;
-use parley::{AlignmentOptions, BreakReason, IndentOptions};
+use parley::{AlignmentOptions, BreakReason, IndentOptions, YieldData};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::values::{
     computed::{BaselineSource, CSSPixelLength, Contain},
@@ -15,7 +15,7 @@ use taffy::{
 };
 
 #[cfg(feature = "floats")]
-use parley::{BreakerState, LineBreakData, YieldData};
+use parley::{BreakerState, LineBreakData};
 #[cfg(feature = "floats")]
 use taffy::{BlockItemStyle as _, Clear, ContentSlot, Float, FloatInsets};
 
@@ -805,15 +805,20 @@ impl LayoutPassState<'_> {
         #[cfg(feature = "floats")]
         let slack = max_advance - width;
 
-        let (alignment, last_line_alignment) = self.nodes[node_id]
+        let (alignment, last_line_alignment, text_wrap_style) = self.nodes[node_id]
             .primary_styles()
             .map(|s| {
                 (
                     stylo_to_parley::text_align(s.clone_text_align()),
                     stylo_to_parley::text_align_last(s.clone_text_align_last()),
+                    s.get_inherited_text().text_wrap_style,
                 )
             })
-            .unwrap_or((parley::layout::Alignment::Start, None));
+            .unwrap_or((
+                parley::layout::Alignment::Start,
+                None,
+                stylo_to_parley::stylo::TextWrapStyle::Auto,
+            ));
 
         inline_layout.layout.set_alignment(
             alignment,
@@ -839,6 +844,8 @@ impl LayoutPassState<'_> {
         let mut line_bottoms = [0.0f64; 2];
         #[cfg(feature = "floats")]
         let mut line_count_so_far = 0usize;
+        #[allow(unused_mut)]
+        let mut encountered_floats = false;
 
         // Perform inline layout
         #[cfg(feature = "floats")]
@@ -849,6 +856,7 @@ impl LayoutPassState<'_> {
             let mut breaker = inline_layout.layout.break_lines();
             let mut line_slot = block_ctx.find_content_slot(0.0, 0.0, Clear::None, None);
             let mut has_active_floats = line_slot.segment_id.is_some();
+            encountered_floats |= has_active_floats;
             let mut pending_floats: Vec<PendingFloat> = Vec::new();
             let state = breaker.state_mut();
             state.set_layout_max_advance(max_advance);
@@ -919,6 +927,7 @@ impl LayoutPassState<'_> {
                         continue;
                     }
                     YieldData::InlineBoxBreak(box_break_data) => {
+                        encountered_floats = true;
                         let state = breaker.state_mut();
                         let node_id = NodeId::from_u64(box_break_data.inline_box_id);
 
@@ -1000,6 +1009,86 @@ impl LayoutPassState<'_> {
                 }
             }
             breaker.finish();
+        }
+
+        // CSS Text 4 `text-wrap-style: balance`: when a block wraps to 2..=6 lines without
+        // float interference, binary-search the narrowest breaking advance that preserves the
+        // exact same line count `N`, then re-break at that balanced advance while aligning
+        // each line within the full container `max_advance`.
+        if text_wrap_style == stylo_to_parley::stylo::TextWrapStyle::Balance
+            && inputs.run_mode == RunMode::PerformLayout
+            && !encountered_floats
+            && max_advance.is_finite()
+            && max_advance > 0.0
+        {
+            let target_lines = counted_line_count(&inline_layout.layout);
+            if (2..=6).contains(&target_lines) {
+                let total_used: f32 = inline_layout
+                    .layout
+                    .lines()
+                    .take(target_lines)
+                    .map(|line| {
+                        let m = line.metrics();
+                        (m.indent + m.advance - m.hanging_advance).max(0.0)
+                    })
+                    .sum();
+                let mut hi = max_advance;
+                let mut lo = (total_used * 0.85 / target_lines as f32).clamp(0.0, hi);
+                let tolerance = 0.5 * scale.max(1.0);
+
+                for _ in 0..14 {
+                    if hi - lo <= tolerance {
+                        break;
+                    }
+                    let mid = 0.5 * (lo + hi);
+                    inline_layout.layout.break_all_lines(Some(mid));
+                    if counted_line_count(&inline_layout.layout) <= target_lines {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+
+                // Final break at the balanced advance `hi`, restoring `max_advance` as each
+                // line's alignment width so `center`/`right`/`end`/`justify` and RTL align
+                // against the container rather than the narrowed break measure.
+                #[cfg(feature = "floats")]
+                {
+                    line_bottoms = [0.0f64; 2];
+                    line_count_so_far = 0;
+                }
+                let mut breaker = inline_layout.layout.break_lines();
+                {
+                    let state = breaker.state_mut();
+                    state.set_layout_max_advance(max_advance);
+                    state.set_line_x(0.0);
+                    state.set_line_max_advance(hi);
+                }
+                while let Some(yield_data) = breaker.break_next() {
+                    match yield_data {
+                        YieldData::LineBreak(_line_break_data) => {
+                            #[cfg(feature = "floats")]
+                            {
+                                line_bottoms[line_count_so_far % 2] = _line_break_data.line_y_end;
+                                line_count_so_far += 1;
+                            }
+                            breaker.set_prior_line_width(max_advance);
+                            let state = breaker.state_mut();
+                            state.set_line_x(0.0);
+                            state.set_line_max_advance(hi);
+                        }
+                        YieldData::InlineBoxBreak(box_break_data) => {
+                            breaker.state_mut().append_inline_box_to_line(
+                                box_break_data.advance,
+                                0.0,
+                                0.0,
+                            );
+                        }
+                        YieldData::MaxHeightExceeded(_) => {}
+                    }
+                }
+                breaker.finish();
+            }
         }
 
         // Propagate the height consumed by floats placed within this container to the
@@ -1394,7 +1483,258 @@ impl LayoutPassState<'_> {
     }
 }
 
+/// Count lines in `layout`, excluding the trailing empty editor line Parley emits after a
+/// terminal forced line break (`<br>` or preserved newline).
+fn counted_line_count<B: parley::Brush>(layout: &parley::Layout<B>) -> usize {
+    let line_count = layout.len();
+    if line_count >= 2
+        && let (Some(prev_line), Some(last_line)) =
+            (layout.get(line_count - 2), layout.get(line_count - 1))
+        && prev_line.break_reason() == BreakReason::Explicit
+        && last_line.text_range().is_empty()
+        && last_line.items().next().is_none()
+    {
+        line_count - 1
+    } else {
+        line_count
+    }
+}
+
 #[inline(always)]
 fn f32_max(a: f32, b: f32) -> f32 {
     a.max(b)
+}
+
+#[cfg(all(test, feature = "woff"))]
+mod tests {
+    use crate::{Attribute, BaseDocument, DocumentConfig, NodeId, qual_name};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+
+    fn test_font_ctx() -> parley::FontContext {
+        let woff2 = include_bytes!("../../../../../examples/wasm_hello/assets/DejaVuSans.woff2");
+        crate::build_single_font_ctx(woff2)
+    }
+
+    fn style_attr(v: &str) -> Attribute {
+        Attribute {
+            name: qual_name!("style"),
+            value: v.to_string(),
+        }
+    }
+
+    fn layout_paragraph(width_px: u32, p_style: &str, text: &str) -> (BaseDocument, NodeId) {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(width_px.max(800), 400, 1.0, ColorScheme::Light)),
+            font_ctx: Some(test_font_ctx()),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html", html), vec![]);
+        let body = m.create_element(qual_name!("body", html), vec![style_attr("margin:0")]);
+        let p = m.create_element(
+            qual_name!("p", html),
+            vec![style_attr(&format!(
+                "margin:0; font-size:20px; width:{width_px}px; {p_style}"
+            ))],
+        );
+        let t = m.create_text_node(text);
+        m.append_children(p, &[t]);
+        m.append_children(body, &[p]);
+        m.append_children(html, &[body]);
+        m.append_children(root_id, &[html]);
+        drop(m);
+        doc.resolve(0.0);
+        (doc, p)
+    }
+
+    fn line_texts_and_advances(doc: &BaseDocument, p_id: NodeId) -> Vec<(String, f32, f32)> {
+        let il = doc
+            .get_node(p_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        il.layout
+            .lines()
+            .map(|line| {
+                let text = il.text[line.text_range()].trim_end().to_string();
+                let m = line.metrics();
+                (text, m.advance - m.hanging_advance, m.offset)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_wrap_balance_balances_two_line_takeaway_and_preserves_alignment() {
+        let text = "Antibiotic resistance enzymes hydrolyze rings rapidly to protect living bacteria.";
+        let (doc_greedy, p_greedy) = layout_paragraph(620, "text-wrap: wrap;", text);
+        let (doc_bal, p_bal) = layout_paragraph(620, "text-wrap: balance;", text);
+
+        let greedy = line_texts_and_advances(&doc_greedy, p_greedy);
+        let balanced = line_texts_and_advances(&doc_bal, p_bal);
+
+        assert_eq!(greedy.len(), 2, "expected greedy 2-line wrap, got {greedy:?}");
+        assert_eq!(
+            balanced.len(),
+            2,
+            "balanced wrap must preserve line count (2), got {balanced:?}"
+        );
+
+        let greedy_diff = (greedy[0].1 - greedy[1].1).abs();
+        let balanced_diff = (balanced[0].1 - balanced[1].1).abs();
+        assert!(
+            balanced_diff + 50.0 < greedy_diff,
+            "text-wrap: balance should substantially equalize line widths: greedy={greedy:?} (diff={greedy_diff:.1}) vs balanced={balanced:?} (diff={balanced_diff:.1})"
+        );
+        assert!(
+            balanced[0].1 < greedy[0].1,
+            "balanced line 1 should be narrower than greedy line 1"
+        );
+
+        // Verify `text-align: center` still centers within the full 620px container.
+        let (doc_center, p_center) =
+            layout_paragraph(620, "text-wrap: balance; text-align: center;", text);
+        let centered = line_texts_and_advances(&doc_center, p_center);
+        assert_eq!(centered.len(), 2);
+        for (line_txt, adv, offset) in &centered {
+            let expected_offset = (620.0 - adv) * 0.5;
+            assert!(
+                (offset - expected_offset).abs() < 2.0,
+                "centered balanced line {line_txt:?} should align within full 620px container: offset={offset}, expected={expected_offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn chromium_line_break_override_and_short_scientific_hyphen_guard() {
+        // Choose widths where the prefix (`β-`, `α-`, `T-`, `E-`) alone would fit on line 1,
+        // so greedy ICU breaking would strand it unless suppressed.
+        for term in ["β-lactamases", "α-helix", "T-cell", "E-cadherin"] {
+            let sentence = format!("Bacteria express {term} rapidly");
+            // Measure width of "Bacteria express " + prefix + "-" to find an adversarial width
+            let (probe_doc, probe_p) = layout_paragraph(800, "", &format!("Bacteria express {term}"));
+            let full_w = line_texts_and_advances(&probe_doc, probe_p)[0].1;
+            let width = (full_w - 25.0).ceil() as u32;
+
+            let (doc, p) = layout_paragraph(width, "", &sentence);
+            let lines = line_texts_and_advances(&doc, p);
+            assert!(lines.len() >= 2, "expected wrap for {term} at width {width}: {lines:?}");
+            assert!(
+                lines.iter().any(|(t, _, _)| t.contains(term)),
+                "scientific term {term:?} was split across lines: {lines:?}"
+            );
+        }
+
+        // Chromium rule: slashes like `mg/mL` stay intact instead of splitting at `/`.
+        let (probe_doc, probe_p) = layout_paragraph(800, "", "Concentration 25 mg/mL");
+        let full_w = line_texts_and_advances(&probe_doc, probe_p)[0].1;
+        let (doc, p) = layout_paragraph((full_w - 15.0).ceil() as u32, "", "Concentration 25 mg/mL today");
+        let lines = line_texts_and_advances(&doc, p);
+        assert!(
+            lines.iter().any(|(t, _, _)| t.contains("mg/mL")),
+            "mg/mL should not break at slash under Chromium rules: {lines:?}"
+        );
+
+        // Longer normal English hyphenated words (`well-known`) remain breakable after `-`.
+        let (probe_doc, probe_p) = layout_paragraph(800, "", "This is well-known");
+        let full_w = line_texts_and_advances(&probe_doc, probe_p)[0].1;
+        let (doc, p) = layout_paragraph((full_w - 25.0).ceil() as u32, "", "This is well-known");
+        let lines = line_texts_and_advances(&doc, p);
+        assert_eq!(lines.len(), 2, "expected well-known to wrap: {lines:?}");
+        assert!(
+            lines[0].0.ends_with("well-"),
+            "longer prefix hyphenated word should still break after '-': {lines:?}"
+        );
+    }
+
+    #[test]
+    fn sup_sub_vertical_align_relative_offset_and_dynamic_update_shift_bounds() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(600, 200, 1.0, ColorScheme::Light)),
+            font_ctx: Some(test_font_ctx()),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html", html), vec![]);
+        let body = m.create_element(qual_name!("body", html), vec![style_attr("margin:0; font-size:24px")]);
+        let p = m.create_element(qual_name!("p", html), vec![style_attr("margin:20px")]);
+
+        let base_span = m.create_element(qual_name!("span", html), vec![]);
+        let t_base = m.create_text_node("Base");
+        m.append_children(base_span, &[t_base]);
+
+        let sup_kw = m.create_element(qual_name!("sup", html), vec![]);
+        let t_sup = m.create_text_node("32");
+        m.append_children(sup_kw, &[t_sup]);
+
+        let sub_kw = m.create_element(qual_name!("sub", html), vec![]);
+        let t_sub = m.create_text_node("50");
+        m.append_children(sub_kw, &[t_sub]);
+
+        let sup_rel = m.create_element(
+            qual_name!("sup", html),
+            vec![style_attr(
+                "font-size:75%; line-height:0; position:relative; vertical-align:baseline; top:-0.5em",
+            )],
+        );
+        let t_sup_rel = m.create_text_node("7");
+        m.append_children(sup_rel, &[t_sup_rel]);
+
+        let dyn_span = m.create_element(
+            qual_name!("span", html),
+            vec![style_attr("vertical-align:baseline")],
+        );
+        let t_dyn = m.create_text_node("D");
+        m.append_children(dyn_span, &[t_dyn]);
+
+        m.append_children(p, &[base_span, sup_kw, sub_kw, sup_rel, dyn_span]);
+        m.append_children(body, &[p]);
+        m.append_children(html, &[body]);
+        m.append_children(root_id, &[html]);
+        drop(m);
+
+        doc.resolve(0.0);
+
+        let rect_of = |d: &BaseDocument, id: NodeId| d.inline_fragment_rects(id).unwrap().next().unwrap();
+        let r_base = rect_of(&doc, base_span);
+        let r_sup = rect_of(&doc, sup_kw);
+        let r_sub = rect_of(&doc, sub_kw);
+        let r_sup_rel = rect_of(&doc, sup_rel);
+        let r_dyn_before = rect_of(&doc, dyn_span);
+
+        assert!(
+            r_sup.y < r_base.y - 2.0,
+            "sup bounds must shift UP: r_sup={r_sup:?} vs r_base={r_base:?}"
+        );
+        assert!(
+            r_sub.y + r_sub.height > r_base.y + r_base.height + 1.0,
+            "sub bounds must shift DOWN: r_sub={r_sub:?} vs r_base={r_base:?}"
+        );
+        assert!(
+            r_sup_rel.y < r_base.y - 2.0
+                && (r_sup_rel.y + r_sup_rel.height) < (r_base.y + r_base.height) - 8.0,
+            "relative sup bounds must shift UP: r_sup_rel={r_sup_rel:?} vs r_base={r_base:?}"
+        );
+        assert!(
+            r_sup.height < r_base.height,
+            "smaller sup fragment height should reflect sup font metrics rather than parent line box: r_sup={r_sup:?} vs r_base={r_base:?}"
+        );
+
+        // Dynamic `vertical-align` mutation must trigger inline-root rebuild (damage.rs fix).
+        // Raising a full-size 24px span by 12px expands the line box top and pushes the line
+        // baseline down, so measure the shift relative to `base_span` after the relayout as well.
+        doc.set_style_property(dyn_span, "vertical-align", "12px");
+        doc.resolve(0.0);
+        let r_base_after = rect_of(&doc, base_span);
+        let r_dyn_after = rect_of(&doc, dyn_span);
+        assert!(
+            r_dyn_after.y < r_dyn_before.y
+                && ((r_base_after.y - r_dyn_after.y) - 12.0).abs() < 1.5,
+            "dynamic set_style_property(vertical-align: 12px) must rebuild inline layout and shift UP by ~12px relative to baseline: before={r_dyn_before:?}, after={r_dyn_after:?}, base_after={r_base_after:?}"
+        );
+    }
 }

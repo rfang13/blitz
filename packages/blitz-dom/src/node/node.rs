@@ -1838,6 +1838,87 @@ impl Node {
         }
     }
 
+    /// Compute the accumulated CSS `position: relative` visual offset `(dx, dy)` in CSS pixels
+    /// for a non-atomic inline element inside `inline_root_id`, walking from `self` up to (but
+    /// excluding) `inline_root_id`.
+    ///
+    /// Per CSS 2.1 §9.4.3, `position: relative` on inline elements shifts painted fragments and
+    /// DOM geometry rects (`getBoundingClientRect` / `getClientRects`) without altering line-box
+    /// metrics or normal flow.
+    pub fn inline_relative_offset(&self, inline_root_id: NodeId) -> (f32, f32) {
+        use style::computed_values::direction::T as StyleDirection;
+        use style::values::generics::position::Inset as GenericInset;
+
+        if self.id == inline_root_id {
+            return (0.0, 0.0);
+        }
+
+        let mut dx = 0.0f32;
+        let mut dy = 0.0f32;
+        let mut cb_info: Option<(f32, f32, bool)> = None;
+
+        let mut current = Some(self.id);
+        while let Some(id) = current {
+            if id == inline_root_id {
+                break;
+            }
+            let node = self.with(id);
+            if let Some(styles) = node.primary_styles()
+                && styles.clone_position() == Position::Relative
+            {
+                let (cb_w, cb_h, is_rtl) = *cb_info.get_or_insert_with(|| {
+                    let root = self.with(inline_root_id);
+                    let cb_node = if root.is_anonymous() {
+                        root.parent.map(|pid| self.with(pid)).unwrap_or(root)
+                    } else {
+                        root
+                    };
+                    let layout = cb_node.unrounded_layout();
+                    let w = (layout.size.width
+                        - layout.border.left
+                        - layout.border.right
+                        - layout.padding.left
+                        - layout.padding.right)
+                        .max(0.0);
+                    let h = (layout.size.height
+                        - layout.border.top
+                        - layout.border.bottom
+                        - layout.padding.top
+                        - layout.padding.bottom)
+                        .max(0.0);
+                    let rtl = cb_node
+                        .primary_styles()
+                        .is_some_and(|s| s.clone_direction() == StyleDirection::Rtl);
+                    (w, h, rtl)
+                });
+
+                let pos = styles.get_position();
+                let resolve = |inset: &style::values::computed::Inset, basis: f32| -> Option<f32> {
+                    match inset {
+                        GenericInset::LengthPercentage(lp) => {
+                            Some(lp.resolve(CSSPixelLength::new(basis)).px())
+                        }
+                        _ => None,
+                    }
+                };
+                let top = resolve(&pos.top, cb_h);
+                let bottom = resolve(&pos.bottom, cb_h);
+                let left = resolve(&pos.left, cb_w);
+                let right = resolve(&pos.right, cb_w);
+
+                dy += top.or_else(|| bottom.map(|b| -b)).unwrap_or(0.0);
+                dx += if is_rtl {
+                    right.map(|r| -r).or(left).unwrap_or(0.0)
+                } else {
+                    left.or_else(|| right.map(|r| -r)).unwrap_or(0.0)
+                };
+            }
+            current = node.parent;
+        }
+
+        (dx, dy)
+    }
+
     /// The per-line-box fragment boxes of a non-atomic inline element, in CSS pixels relative
     /// to the border box of its inline root.
     ///
@@ -1902,18 +1983,29 @@ impl Node {
             for item in line.items() {
                 match item {
                     PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        if !is_in_target(glyph_run.style().brush.id) {
+                        let run_node_id = glyph_run.style().brush.id;
+                        if !is_in_target(run_node_id) {
                             continue;
                         }
-                        let x0 = glyph_run.offset();
+                        let (rel_dx, rel_dy) =
+                            self.with(run_node_id).inline_relative_offset(inline_root_id);
+                        let metrics = glyph_run.run().font_metrics();
+                        let x0 = glyph_run.offset() + rel_dx * scale;
                         let x1 = x0 + glyph_run.advance();
-                        // Use the line box's block extent rather than the
-                        // run's font ascent/descent: fonts with small
-                        // typographic metrics would otherwise produce rects
-                        // that clip the rendered glyphs. This matches the
-                        // geometry used for text selection highlights.
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
+                        // Position the inline fragment vertically from the run's own shifted
+                        // baseline and font ascent/descent (plus any `position: relative` offset),
+                        // matching Chromium's inline content-area rects for `<sup>`, `<sub>`,
+                        // `<strong>`, `<em>`, and `<span>`. Fall back to the line box only if
+                        // the font has degenerate zero ascent/descent.
+                        let (y0, y1) = if metrics.ascent + metrics.descent > 0.0 {
+                            let baseline = glyph_run.baseline() + rel_dy * scale;
+                            (baseline - metrics.ascent, baseline + metrics.descent)
+                        } else {
+                            (
+                                line_metrics.block_min_coord + rel_dy * scale,
+                                line_metrics.block_max_coord + rel_dy * scale,
+                            )
+                        };
                         union(&mut line_rect, x0, y0, x1, y1);
                     }
                     PositionedLayoutItem::InlineBox(inline_box) => {

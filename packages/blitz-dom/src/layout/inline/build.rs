@@ -1,7 +1,10 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::{
-    FontContext, InlineBox, InlineBoxKind, LayoutContext, TreeBuilder, WhiteSpaceCollapse,
+    CHROMIUM_LINE_BREAK_OVERRIDE, FontContext, InlineBox, InlineBoxKind, LayoutContext,
+    LineBreakContext, TreeBuilder, WhiteSpaceCollapse,
 };
 use style::{
     computed_values::position::T as PositionProperty,
@@ -20,6 +23,13 @@ use crate::{
     node::{ListItemLayout, ListItemLayoutPosition, Marker, TextBrush, TextLayout},
     stylo_to_parley,
 };
+
+/// Whether `ch` is a Latin or Greek letter that can form a short 1–2 char scientific
+/// hyphenated prefix (e.g. `β-lactamases`, `α-helix`, `T-cell`, `E-cadherin`, `NF-κB`).
+#[inline]
+fn is_short_hyphen_prefix_char(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ('\u{0370}'..='\u{03FF}').contains(&ch)
+}
 
 pub(crate) fn build_inline_layout_into(
     nodes: &crate::NodeTree,
@@ -45,8 +55,45 @@ pub(crate) fn build_inline_layout_into(
             ..Default::default()
         });
 
+    let suppress_soft_hyphen = root_node_style.as_deref().is_some_and(|s| {
+        s.get_inherited_text().hyphens == stylo_to_parley::stylo::Hyphens::None
+    });
+
+    // Chromium-compatible line-break rules plus a guard keeping short 1–2 char Greek/Latin
+    // hyphenated scientific prefixes (`β-lactamases`, `α-helix`, `T-cell`, `E-cadherin`)
+    // attached instead of stranding a 1–2 character prefix at the end of a line.
+    // `parley_engine` invokes the override strictly left-to-right per adjacent code-point pair.
+    let prefix_len = AtomicU8::new(0);
+    let line_break_override = move |cx: LineBreakContext| -> Option<bool> {
+        let mut len = prefix_len.load(Ordering::Relaxed);
+        if cx.before == '-' {
+            prefix_len.store(0, Ordering::Relaxed);
+            if len > 0
+                && len <= 2
+                && cx.before_before.is_some_and(is_short_hyphen_prefix_char)
+                && cx.after.is_alphanumeric()
+            {
+                return Some(false);
+            }
+        } else if is_short_hyphen_prefix_char(cx.before) {
+            if !cx.before_before.is_some_and(is_short_hyphen_prefix_char) {
+                len = 0;
+            }
+            prefix_len.store(len.saturating_add(1), Ordering::Relaxed);
+        } else {
+            prefix_len.store(0, Ordering::Relaxed);
+        }
+
+        if suppress_soft_hyphen && cx.before == '\u{00AD}' {
+            return Some(false);
+        }
+
+        CHROMIUM_LINE_BREAK_OVERRIDE(cx)
+    };
+
     // Create a parley tree builder
     let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
+    builder.set_line_break_override(Some(&line_break_override));
     if let Some(style) = root_node_style.as_deref() {
         builder.set_base_direction(stylo_to_parley::base_direction(
             style.clone_direction(),

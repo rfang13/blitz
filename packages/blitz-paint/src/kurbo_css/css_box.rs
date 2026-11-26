@@ -150,6 +150,9 @@ impl CssBox {
             }
         }
 
+        if !path.elements().is_empty() {
+            path.close_path();
+        }
         path
     }
 
@@ -630,9 +633,44 @@ impl BuildBezpath for BezPath {
 
 /// Get the start angle of the arc based on the border width and the radii
 fn start_angle(bt_width: f64, br_width: f64, radii: Vec2) -> f64 {
+    use std::f64::consts::{FRAC_PI_4, SQRT_2};
+
+    if !bt_width.is_finite()
+        || !br_width.is_finite()
+        || !radii.x.is_finite()
+        || !radii.y.is_finite()
+    {
+        return FRAC_PI_4;
+    }
+    if bt_width <= 0.0 && br_width <= 0.0 {
+        return FRAC_PI_4;
+    }
+    if bt_width <= 0.0 {
+        // Mathematical limit as bt_width -> 0+: w -> 0+, k -> +inf, s -> 1, 2*atan(1) = pi/2.
+        // Allows single-side vertical borders (border-left / border-right) on rounded boxes
+        // to sweep the full quarter-corner arc tapering cleanly to 0 at the horizontal edge.
+        return FRAC_PI_2;
+    }
+    if br_width <= 0.0 {
+        // Mathematical limit as br_width -> 0+: w -> +inf, k -> 0+, s -> 0, 2*atan(0) = 0.
+        return 0.0;
+    }
+    if radii.x <= 0.0 && radii.y <= 0.0 {
+        return FRAC_PI_4;
+    }
+    if radii.y <= 0.0 {
+        return 0.0;
+    }
+    if radii.x <= 0.0 {
+        return FRAC_PI_2;
+    }
+
     // slope of the border intersection split
     let w = bt_width / br_width;
     let x = radii.y / (w * radii.x);
+    if !x.is_finite() || x < 0.0 {
+        return if x.is_sign_positive() { FRAC_PI_2 } else { 0.0 };
+    }
 
     /*
     Any point on an ellipse is given by:
@@ -668,7 +706,6 @@ fn start_angle(bt_width: f64, br_width: f64, radii: Vec2) -> f64 {
     radius with 40px/10px border widths), always yielding t in [0, π/2).
     */
 
-    use std::f64::consts::SQRT_2;
     let sqrt_x = x.sqrt();
     let s = sqrt_x / (sqrt_x + SQRT_2);
     s.atan() * 2.0
@@ -787,6 +824,132 @@ mod tests {
                 assert_solves(bt, br, Vec2 { x: rx, y: ry });
             }
         }
+    }
+
+    fn collect_path_points(path: &BezPath) -> Vec<Point> {
+        path.elements()
+            .iter()
+            .flat_map(|el| match *el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => vec![p],
+                PathEl::QuadTo(a, b) => vec![a, b],
+                PathEl::CurveTo(a, b, c) => vec![a, b, c],
+                PathEl::ClosePath => vec![],
+            })
+            .collect()
+    }
+
+    fn assert_valid_closed_path(path: &BezPath, rect: Rect, label: &str) {
+        assert!(!path.elements().is_empty(), "{label}: path must not be empty");
+        assert!(
+            matches!(path.elements().last(), Some(PathEl::ClosePath)),
+            "{label}: path must be closed"
+        );
+        let pts = collect_path_points(path);
+        assert!(!pts.is_empty(), "{label}: path must contain points");
+        for p in &pts {
+            assert!(
+                p.x.is_finite() && p.y.is_finite(),
+                "{label}: non-finite point {p:?}"
+            );
+            assert!(
+                (rect.x0 - 0.05..=rect.x1 + 0.05).contains(&p.x)
+                    && (rect.y0 - 0.05..=rect.y1 + 0.05).contains(&p.y),
+                "{label}: point {p:?} escaped border box {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn start_angle_handles_zero_and_degenerate_inputs() {
+        let r = Vec2::new(16.0, 16.0);
+        assert_eq!(start_angle(0.0, 10.0, r), FRAC_PI_2);
+        assert_eq!(start_angle(3.0, 0.0, r), 0.0);
+        assert!(start_angle(0.0, 0.0, r).is_finite());
+        assert!(start_angle(4.0, 4.0, Vec2::ZERO).is_finite());
+        assert!(start_angle(4.0, 4.0, Vec2::new(0.0, 16.0)).is_finite());
+        assert!(start_angle(4.0, 4.0, Vec2::new(16.0, 0.0)).is_finite());
+        assert!(start_angle(f64::NAN, 10.0, r).is_finite());
+    }
+
+    #[test]
+    fn single_side_and_partial_rounded_borders_are_finite_and_closed() {
+        let rect = Rect::new(0.0, 0.0, 400.0, 120.0);
+        let r16 = NonUniformRoundedRectRadii {
+            top_left: Vec2::new(16.0, 16.0),
+            top_right: Vec2::new(16.0, 16.0),
+            bottom_right: Vec2::new(16.0, 16.0),
+            bottom_left: Vec2::new(16.0, 16.0),
+        };
+
+        // border-left: 10px solid + border-radius: 16px (e.g. .zl-takeaway)
+        let left_only = CssBox::new(rect, Insets::new(10.0, 0.0, 0.0, 0.0), Insets::ZERO, 0.0, r16);
+        let left_path = left_only.border_edge_shape(Edge::Left);
+        assert_valid_closed_path(&left_path, rect, "left-only r=16");
+        let pts = collect_path_points(&left_path);
+        assert!(pts.iter().any(|p| p.x.abs() < 0.05), "left border must touch x=0");
+        assert!(
+            pts.iter().any(|p| (p.x - 16.0).abs() < 0.5 && p.y.abs() < 0.5),
+            "left border must sweep corner arc up to (16, 0)"
+        );
+
+        // border-right: 10px solid + border-radius: 16px
+        let right_only =
+            CssBox::new(rect, Insets::new(0.0, 0.0, 10.0, 0.0), Insets::ZERO, 0.0, r16);
+        assert_valid_closed_path(
+            &right_only.border_edge_shape(Edge::Right),
+            rect,
+            "right-only r=16",
+        );
+
+        // border-top: 3px solid + border-radius: 16px
+        let top_only = CssBox::new(rect, Insets::new(0.0, 3.0, 0.0, 0.0), Insets::ZERO, 0.0, r16);
+        assert_valid_closed_path(
+            &top_only.border_edge_shape(Edge::Top),
+            rect,
+            "top-only r=16",
+        );
+
+        // border-bottom: 3px solid + border-radius: 16px
+        let bottom_only =
+            CssBox::new(rect, Insets::new(0.0, 0.0, 0.0, 3.0), Insets::ZERO, 0.0, r16);
+        assert_valid_closed_path(
+            &bottom_only.border_edge_shape(Edge::Bottom),
+            rect,
+            "bottom-only r=16",
+        );
+
+        // L-shaped border-top + border-left + border-radius: 16px
+        let l_shape = CssBox::new(rect, Insets::new(8.0, 4.0, 0.0, 0.0), Insets::ZERO, 0.0, r16);
+        assert_valid_closed_path(&l_shape.border_edge_shape(Edge::Top), rect, "L-shape Top");
+        assert_valid_closed_path(&l_shape.border_edge_shape(Edge::Left), rect, "L-shape Left");
+
+        // Radius smaller than border width (0 < r < border_left, no inner infill)
+        let r6 = NonUniformRoundedRectRadii {
+            top_left: Vec2::new(6.0, 6.0),
+            top_right: Vec2::new(6.0, 6.0),
+            bottom_right: Vec2::new(6.0, 6.0),
+            bottom_left: Vec2::new(6.0, 6.0),
+        };
+        let small_r = CssBox::new(rect, Insets::new(10.0, 0.0, 0.0, 0.0), Insets::ZERO, 0.0, r6);
+        assert_valid_closed_path(
+            &small_r.border_edge_shape(Edge::Left),
+            rect,
+            "left-only r=6 < bw=10",
+        );
+
+        // Double / groove / ridge slices on single-side rounded border must stay finite
+        let outer_slice = left_only.border_slice(0.0, 1.0 / 3.0);
+        let inner_slice = left_only.border_slice(2.0 / 3.0, 1.0);
+        assert_valid_closed_path(
+            &outer_slice.border_edge_shape(Edge::Left),
+            rect,
+            "left-only outer slice",
+        );
+        assert_valid_closed_path(
+            &inner_slice.border_edge_shape(Edge::Left),
+            rect,
+            "left-only inner slice",
+        );
     }
 }
 

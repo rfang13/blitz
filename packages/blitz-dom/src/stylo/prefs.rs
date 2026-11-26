@@ -14,6 +14,9 @@ pub(crate) fn init_stylo_prefs() {
         style_config::set_pref!("layout.css.progress-function.enabled", true);
         style_config::set_pref!("layout.css.font-variations.enabled", true);
         style_config::set_pref!("layout.css.text-indent-keywords.enabled", true);
+        style_config::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+        style_config::set_pref!("layout.css.text-wrap-style.pretty.enabled", true);
+        style_config::set_pref!("layout.css.hyphens.enabled", true);
         style_config::set_pref!("layout.css.word-break.break-word.enabled", true);
         #[cfg(feature = "writing-mode")]
         {

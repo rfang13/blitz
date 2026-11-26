@@ -369,6 +369,8 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
             || old_box.float != new_box.float
             || old_box.position != new_box.position
             || old_box.contain != new_box.contain
+            || old_box.slow_clone_alignment_baseline() != new_box.slow_clone_alignment_baseline()
+            || old_box.get_baseline_shift() != new_box.get_baseline_shift()
             || old.clone_visibility() != new.clone_visibility()
         {
             return true;
@@ -424,6 +426,9 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
         !std::ptr::eq(old_text, new_text)
             && (old_text.white_space_collapse != new_text.white_space_collapse
                 || old_text.text_transform != new_text.text_transform
+                || old_text.text_wrap_mode != new_text.text_wrap_mode
+                || old_text.text_wrap_style != new_text.text_wrap_style
+                || old_text.hyphens != new_text.hyphens
                 || old_text.word_break != new_text.word_break
                 || old_text.line_break != new_text.line_break
                 || old_text.overflow_wrap != new_text.overflow_wrap

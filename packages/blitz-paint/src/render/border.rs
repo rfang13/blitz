@@ -258,7 +258,7 @@ impl ElementCx<'_, '_> {
             };
             let color = color.resolve_to_absolute(&current_color).as_srgb_color();
 
-            if color.components[3] <= 0.0 {
+            if color.components[3] <= 0.0 || self.edge_width(edge) <= 0.0 {
                 continue;
             }
 
@@ -676,6 +676,170 @@ impl ElementCx<'_, '_> {
             None,
             &path,
             AntiAliasing::Enabled,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyrender::{Paint, Scene, recording::RenderCommand};
+    use blitz_dom::{Attribute, BaseDocument, DocumentConfig, qual_name};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+    use kurbo::{BezPath, PathEl, Shape as _};
+    use peniko::Color;
+
+    fn assert_path_finite(path: &BezPath, label: &str) {
+        assert!(!path.elements().is_empty(), "{label}: empty path");
+        for el in path.elements() {
+            match *el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+                    assert!(p.x.is_finite() && p.y.is_finite(), "{label}: non-finite {p:?}");
+                }
+                PathEl::QuadTo(a, b) => {
+                    assert!(
+                        a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite(),
+                        "{label}: non-finite quad"
+                    );
+                }
+                PathEl::CurveTo(a, b, c) => {
+                    assert!(
+                        a.x.is_finite()
+                            && a.y.is_finite()
+                            && b.x.is_finite()
+                            && b.y.is_finite()
+                            && c.x.is_finite()
+                            && c.y.is_finite(),
+                        "{label}: non-finite curve"
+                    );
+                }
+                PathEl::ClosePath => {}
+            }
+        }
+    }
+
+    fn paint_box_with_style(box_style: &str, child_style: Option<&str>) -> Scene {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let attr = |k: &str, v: &str| Attribute {
+            name: qual_name!("style"),
+            value: if k == "style" { v.to_string() } else { String::new() },
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![attr("style", "margin:0")]);
+        let div = mutator.create_element(qual_name!("div", html), vec![attr("style", box_style)]);
+        if let Some(cs) = child_style {
+            let child = mutator.create_element(qual_name!("div", html), vec![attr("style", cs)]);
+            mutator.append_children(div, &[child]);
+        }
+        mutator.append_children(body, &[div]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        let mut scene = Scene::new();
+        crate::paint_scene(&mut scene, &mut doc, 1.0, 400, 300, 0, 0);
+        scene
+    }
+
+    fn paint_matches(paint: &Paint, expected: Color) -> bool {
+        let Paint::Solid(c) = paint else {
+            return false;
+        };
+        c.components
+            .iter()
+            .zip(expected.components.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-3)
+    }
+
+    #[test]
+    fn draw_border_single_side_left_with_radius_emits_finite_fill() {
+        let target = Color::from_rgb8(29, 78, 216);
+        let scene = paint_box_with_style(
+            "width: 240px; height: 80px; border-left: 10px solid rgb(29, 78, 216); border-radius: 16px;",
+            None,
+        );
+        let border_fills: Vec<_> = scene
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::Fill(f) if paint_matches(&f.brush, target) => Some(f),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(border_fills.len(), 1, "expected 1 solid fill for left border");
+        assert_path_finite(&border_fills[0].shape, "border-left + border-radius");
+        let bbox = border_fills[0].shape.bounding_box();
+        assert!(bbox.width() >= 10.0 && bbox.height() >= 70.0, "unexpected bbox {bbox:?}");
+    }
+
+    #[test]
+    fn draw_border_top_with_zero_width_solid_siblings_not_poisoned() {
+        let target = Color::from_rgb8(29, 78, 216);
+        let scene = paint_box_with_style(
+            "width: 240px; height: 80px; border-style: solid; border-width: 3px 0 0 0; border-color: rgb(29, 78, 216); border-radius: 16px;",
+            None,
+        );
+        let border_fills: Vec<_> = scene
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::Fill(f) if paint_matches(&f.brush, target) => Some(f),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            border_fills.len(),
+            1,
+            "expected 1 clean top border fill without zero-width sibling poisoning"
+        );
+        assert_path_finite(&border_fills[0].shape, "border-width: 3px 0 0 0 solid");
+        let bbox = border_fills[0].shape.bounding_box();
+        assert!(bbox.width() >= 200.0 && bbox.height() >= 3.0, "unexpected bbox {bbox:?}");
+    }
+
+    #[test]
+    fn draw_border_l_shape_with_radius_emits_finite_fill() {
+        let target = Color::from_rgb8(29, 78, 216);
+        let scene = paint_box_with_style(
+            "width: 240px; height: 80px; border-top: 4px solid rgb(29, 78, 216); border-left: 8px solid rgb(29, 78, 216); border-radius: 16px;",
+            None,
+        );
+        let border_fills: Vec<_> = scene
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::Fill(f) if paint_matches(&f.brush, target) => Some(f),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(border_fills.len(), 1, "expected 1 batched fill for L-shape border");
+        assert_path_finite(&border_fills[0].shape, "L-shape border + border-radius");
+        let bbox = border_fills[0].shape.bounding_box();
+        assert!(bbox.width() >= 200.0 && bbox.height() >= 70.0, "unexpected bbox {bbox:?}");
+    }
+
+    #[test]
+    fn opacity_layer_does_not_clip_overflowing_children_to_border_box() {
+        let scene = paint_box_with_style(
+            "width: 100px; height: 50px; opacity: 0.5; background: rgb(200, 200, 200);",
+            Some("width: 220px; height: 120px; background: rgb(220, 38, 38);"),
+        );
+        let opacity_layer = scene.commands.iter().find_map(|cmd| match cmd {
+            RenderCommand::PushLayer(layer) if (layer.alpha - 0.5).abs() < 0.01 => Some(layer),
+            _ => None,
+        });
+        let layer = opacity_layer.expect("expected an opacity PushLayer command");
+        let clip_bbox = layer.transform.transform_rect_bbox(layer.clip.bounding_box());
+        assert!(
+            clip_bbox.width() >= 399.0 && clip_bbox.height() >= 299.0,
+            "opacity layer clip {clip_bbox:?} should cover viewport rather than tightly clipping to 100x50 border box"
         );
     }
 }

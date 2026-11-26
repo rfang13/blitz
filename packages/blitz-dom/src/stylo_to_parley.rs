@@ -9,9 +9,12 @@ use crate::node::TextBrush;
 // Module of type aliases so we can refer to stylo types with nicer names
 pub(crate) mod stylo {
     pub(crate) use style::computed_values::direction::T as Direction;
+    pub(crate) use style::computed_values::font_kerning::T as FontKerning;
     pub(crate) use style::computed_values::font_variant_caps::T as FontVariantCaps;
     pub(crate) use style::computed_values::font_variant_position::T as FontVariantPosition;
+    pub(crate) use style::computed_values::hyphens::T as Hyphens;
     pub(crate) use style::computed_values::text_wrap_mode::T as TextWrapMode;
+    pub(crate) use style::computed_values::text_wrap_style::T as TextWrapStyle;
     pub(crate) use style::computed_values::unicode_bidi::T as UnicodeBidi;
     pub(crate) use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
     pub(crate) use style::properties::ComputedValues;
@@ -301,19 +304,30 @@ pub(crate) fn font_variant_east_asian(
     }
 }
 
+/// Map the `font-kerning` property to the OpenType `kern` feature.
+pub(crate) fn font_kerning(input: stylo::FontKerning, out: &mut Vec<parley::FontFeature>) {
+    match input {
+        // `auto` defers to the shaper's default (HarfRust enables `kern` by default
+        // for horizontal text, matching Chromium/Firefox).
+        stylo::FontKerning::Auto => {}
+        stylo::FontKerning::None => out.push(feature(b"kern", 0)),
+        stylo::FontKerning::Normal => out.push(feature(b"kern", 1)),
+    }
+}
+
 /// Build the full list of OpenType font features for a computed font style.
 ///
 /// Per the CSS Fonts feature precedence rules
 /// (<https://drafts.csswg.org/css-fonts/#feature-precedence>), features implied by the
-/// high-level `font-variant-*` properties are applied first, and the low-level
-/// `font-feature-settings` property is applied last so that it takes precedence.
+/// high-level `font-kerning` and `font-variant-*` properties are applied first, and the
+/// low-level `font-feature-settings` property is applied last so that it takes precedence.
 ///
-/// Parley stably sorts the feature list by tag and HarfBuzz applies the last of any
-/// duplicate tags, so appending `font-feature-settings` after the `font-variant-*`
-/// features gives it the higher precedence required by the spec.
+/// When deduplicating by tag, the last occurrence is retained so `font-feature-settings`
+/// overrides earlier high-level entries.
 pub(crate) fn font_features(font_styles: &stylo::Font) -> Vec<parley::FontFeature> {
     let mut features = Vec::new();
 
+    self::font_kerning(font_styles.font_kerning, &mut features);
     self::font_variant_ligatures(font_styles.font_variant_ligatures, &mut features);
     self::font_variant_caps(font_styles.font_variant_caps, &mut features);
     self::font_variant_numeric(font_styles.font_variant_numeric, &mut features);
@@ -322,6 +336,8 @@ pub(crate) fn font_features(font_styles: &stylo::Font) -> Vec<parley::FontFeatur
 
     self::font_feature_settings(&font_styles.font_feature_settings, &mut features);
 
+    // Reverse before stable sort + dedup so the LAST (highest-precedence) entry per tag wins.
+    features.reverse();
     features.sort_by_key(|feature| feature.tag);
     features.dedup_by_key(|feature| feature.tag);
 
@@ -709,5 +725,28 @@ mod tests {
         assert_eq!(flat, vec![(*b"tnum", 1), (*b"tnum", 0)]);
         let last_tnum = flat.iter().rev().find(|(tag, _)| tag == b"tnum").unwrap();
         assert_eq!(last_tnum.1, 0);
+    }
+
+    #[test]
+    fn font_kerning_maps_and_feature_settings_override() {
+        let mut out = Vec::new();
+        font_kerning(stylo::FontKerning::Auto, &mut out);
+        assert!(out.is_empty(), "auto defers to HarfRust default kerning");
+
+        font_kerning(stylo::FontKerning::None, &mut out);
+        assert_eq!(pairs(&out), vec![(*b"kern", 0)]);
+
+        out.clear();
+        font_kerning(stylo::FontKerning::Normal, &mut out);
+        assert_eq!(pairs(&out), vec![(*b"kern", 1)]);
+
+        // Verify `font_features` keeps the LAST entry per tag so `font-feature-settings`
+        // overrides both `font-variant-*` and `font-kerning`.
+        let mut font = stylo::Font::initial_values().clone();
+        font.font_kerning = stylo::FontKerning::None;
+        font.font_variant_numeric = stylo::FontVariantNumeric::TABULAR_NUMS;
+        font.font_feature_settings = feature_settings(&[(b"kern", 1), (b"tnum", 0)]);
+        let resolved = font_features(&font);
+        assert_eq!(pairs(&resolved), vec![(*b"kern", 1), (*b"tnum", 0)]);
     }
 }
